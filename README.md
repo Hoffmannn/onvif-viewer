@@ -1,6 +1,6 @@
 # ONVIF Monitor (Windows)
 
-Monitor 2×2 com descoberta ONVIF, stream **RTSP contínuo** (FFmpeg), PTZ e reconnect automático.
+Monitor 2×2 com descoberta ONVIF, stream RTSP, PTZ, gravação leve e timeline.
 
 ## Requisitos
 
@@ -21,13 +21,18 @@ Duplo clique em `start-viewer.bat` **ou** `npm start`
 
 | Ação | Como |
 |------|------|
-| Selecionar câmera | Clique (aparecem setas PTZ) |
-| Mover PTZ | Segurar seta na tela ou setas do teclado |
+| Selecionar câmera | Clique (setas PTZ no canto) |
+| Mover PTZ | Segurar seta ou teclado |
 | Ampliar 1×1 | Duplo clique |
-| Voltar ao 2×2 | Duplo clique de novo |
-| Slot vazio | A cada 30s busca novas câmeras ONVIF |
+| Timeline / gravação | Barra inferior (voltar no tempo) |
+| AO VIVO | Botão na barra inferior |
+| Slot vazio | A cada 30s busca novas câmeras |
 | Redescobrir | `R` |
-| Janela cheia | `F` |
-| Sair | `Q` / `Esc` |
+| Sair | `Q` / `Esc` / fechar janela |
 
-Se o sinal cair, o viewer reconecta sozinho com backoff.
+### Gravação
+
+- Todas as câmeras são gravadas em `recordings/` com FFmpeg **`-c copy`** (sem reencode)
+- Segmentos de 60s (editável em `config.json`)
+- Limite de disco: `max_recordings_gb` (padrão **30**)
+- Ao ultrapassar o limite, os arquivos **mais antigos** são apagados automaticamente

@@ -1,15 +1,16 @@
 """
-Monitor ONVIF (Windows) — grid 2x2 com RTSP contínuo via FFmpeg.
+Monitor ONVIF (Windows) — grid 2x2 com RTSP, PTZ, gravacao e timeline.
 
 Mouse:
-  Clique .............. seleciona câmera (mostra setas PTZ)
-  Segurar seta ........ movimenta PTZ
-  Duplo clique ........ alterna 1x1 / 2x2
+  Clique .............. seleciona camera (setas PTZ)
+  Segurar seta ........ PTZ
+  Duplo clique ........ 1x1 / 2x2
+  Timeline / botoes ... playback e AO VIVO
 
 Teclado:
-  Setas ............... PTZ da câmera selecionada
+  Setas ............... PTZ
   R ................... rediscobrir
-  F ................... janela tela cheia
+  F ................... tela cheia
   Esc / Q ............. sair
 """
 
@@ -30,10 +31,21 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from controls import (
+    TIMELINE_H,
+    draw_control_bar,
+    hit_controls,
+    timeline_ts,
+)
+from playback import FilePlaybackWorker
+from recorder import RecordingManager, recordings_span
+
 ROOT = Path(__file__).resolve().parent
 CELL_W, CELL_H = 960, 540
 GRID_COLS, GRID_ROWS = 2, 2
 SLOT_COUNT = GRID_COLS * GRID_ROWS
+MOSAIC_W = CELL_W * GRID_COLS
+MOSAIC_H = CELL_H * GRID_ROWS
 WINDOW = "ONVIF Monitor"
 ARROW_SIZE = 34
 STALE_SECONDS = 8.0
@@ -480,6 +492,16 @@ class MonitorApp:
         self._discovering = False
         self._last_discover_at = time.time()
         self._discover_status = ""
+        self.recorder = RecordingManager(ffmpeg)
+        self.live = True
+        self.playing = False
+        self.playhead = time.time()
+        self._play_origin_media = 0.0
+        self._play_origin_wall = 0.0
+        self._timeline_drag = False
+        self._control_layout = None
+        self._playback: dict[str, FilePlaybackWorker] = {}
+        self._timeline_range = (time.time() - 3600, time.time())
         self.start_workers(cameras)
 
     def start_workers(self, cameras: list[CameraInfo]) -> None:
@@ -492,11 +514,15 @@ class MonitorApp:
                 time.sleep(CONNECT_STAGGER_S)
 
     def stop_workers(self) -> None:
+        for pb in list(self._playback.values()):
+            pb.stop()
+        self._playback.clear()
         with self._workers_lock:
             current = list(self.workers)
             self.workers = [None] * SLOT_COUNT
         for w in current:
             if w:
+                self.recorder.stop_camera(w.camera.hostname)
                 w.stop()
         for w in current:
             if w:
@@ -514,6 +540,7 @@ class MonitorApp:
             self.workers[slot] = worker
             if not any(c.hostname == cam.hostname for c in self.cameras):
                 self.cameras.append(cam)
+        self.recorder.start_camera(cam.hostname, normalize_rtsp_url(cam.stream_uri))
         print(f"Slot {slot + 1}: {cam.label}")
         return True
 
@@ -591,14 +618,27 @@ class MonitorApp:
                 msg = f"Slot {slot + 1} - {self._discover_status}"
             return placeholder(msg, (target_w, target_h))
 
-        with w.lock:
-            frame = None if w.frame is None else w.frame.copy()
-            fps = w.fps
-            err = w.error
-            reconnects = w.reconnects
+        frame = None
+        fps = 0.0
+        err = None
+        reconnects = 0
 
-        if frame is None:
-            frame = placeholder(f"Conectando {w.label}...")
+        if self.live:
+            with w.lock:
+                frame = None if w.frame is None else w.frame.copy()
+                fps = w.fps
+                err = w.error
+                reconnects = w.reconnects
+            if frame is None:
+                frame = placeholder(f"Conectando {w.label}...")
+        else:
+            pb = self._ensure_playback(w.camera.hostname)
+            with pb.lock:
+                frame = None if pb.frame is None else pb.frame.copy()
+                err = pb.error
+            fps = 0.0
+            if frame is None:
+                frame = placeholder(f"Sem gravacao {w.label}")
 
         if frame.shape[1] != target_w or frame.shape[0] != target_h:
             frame = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
@@ -613,14 +653,112 @@ class MonitorApp:
             reconnects=reconnects,
         )
 
+    def _ensure_playback(self, hostname: str) -> FilePlaybackWorker:
+        pb = self._playback.get(hostname)
+        if pb is None:
+            pb = FilePlaybackWorker(hostname, self.ffmpeg, CELL_W, CELL_H)
+            pb.start()
+            self._playback[hostname] = pb
+        return pb
+
+    def enter_playback(self, ts: Optional[float] = None) -> None:
+        self.live = False
+        if ts is None:
+            t0, t1 = recordings_span()
+            ts = min(t1, max(t0, self.playhead))
+        self.playhead = ts
+        self.playing = False
+        self._play_origin_media = ts
+        self._play_origin_wall = time.time()
+        with self._workers_lock:
+            hosts = [w.camera.hostname for w in self.workers if w]
+        for host in hosts:
+            pb = self._ensure_playback(host)
+            pb.set_playing(False)
+            pb.seek(ts)
+
+    def go_live(self) -> None:
+        self.live = True
+        self.playing = False
+        for pb in self._playback.values():
+            pb.set_playing(False)
+        self.playhead = time.time()
+        print("AO VIVO")
+
+    def set_playing(self, playing: bool) -> None:
+        if self.live:
+            self.enter_playback(self.playhead)
+        self.playing = playing
+        if playing:
+            self._play_origin_media = self.playhead
+            self._play_origin_wall = time.time()
+        for pb in self._playback.values():
+            pb.set_playing(playing)
+            if playing:
+                pb.seek(self.playhead)
+
+    def jump(self, delta: float) -> None:
+        if self.live:
+            self.enter_playback(time.time() + delta if delta < 0 else time.time() - 60)
+        t0, t1 = recordings_span()
+        self.playhead = min(t1, max(t0, self.playhead + delta))
+        if self.playing:
+            self._play_origin_media = self.playhead
+            self._play_origin_wall = time.time()
+        for pb in self._playback.values():
+            pb.set_playing(self.playing)
+            pb.seek(self.playhead)
+
     def build_frame(self) -> np.ndarray:
         if self.solo is not None:
-            return self.render_cell(self.solo, CELL_W * GRID_COLS, CELL_H * GRID_ROWS)
+            mosaic = self.render_cell(self.solo, MOSAIC_W, MOSAIC_H)
+        else:
+            cells = [self.render_cell(i, CELL_W, CELL_H) for i in range(SLOT_COUNT)]
+            mosaic = np.vstack([np.hstack(cells[0:2]), np.hstack(cells[2:4])])
 
-        cells = [self.render_cell(i, CELL_W, CELL_H) for i in range(SLOT_COUNT)]
-        top = np.hstack(cells[0:2])
-        bottom = np.hstack(cells[2:4])
-        return np.vstack([top, bottom])
+        canvas = np.zeros((MOSAIC_H + TIMELINE_H, MOSAIC_W, 3), dtype=np.uint8)
+        canvas[:MOSAIC_H, :MOSAIC_W] = mosaic
+
+        hours = float(self.recorder.cfg.get("timeline_hours", 24))
+        t0, t1 = recordings_span()
+        # Fim = agora (ou ultimo segmento); inicio = gravacao mais antiga (sem ir antes)
+        view_t1 = max(t1, time.time())
+        view_t0 = t0
+        # Se o historico for enorme, limita a janela visivel mantendo o fim em "agora"
+        max_span = max(60.0, hours * 3600)
+        if view_t1 - view_t0 > max_span:
+            view_t0 = view_t1 - max_span
+            # Nunca antes da gravacao mais antiga
+            view_t0 = max(view_t0, t0)
+        if self.live:
+            self.playhead = view_t1
+
+        self._control_layout = draw_control_bar(
+            canvas,
+            MOSAIC_H,
+            view_t0,
+            view_t1,
+            self.playhead,
+            self.live,
+            self.playing,
+            self.recorder.usage_gb(),
+            self.recorder.max_gb,
+        )
+        # guarda range atual para hit-test
+        self._timeline_range = (view_t0, view_t1)
+        return canvas
+
+    def tick_playback(self) -> None:
+        if self.live or not self.playing:
+            return
+        # 1 segundo de midia por 1 segundo real
+        self.playhead = self._play_origin_media + (time.time() - self._play_origin_wall)
+        _, t1 = recordings_span()
+        if self.playhead >= t1 - 0.2:
+            self.playhead = t1
+            self.playing = False
+            for pb in self._playback.values():
+                pb.set_playing(False)
 
     def watchdog(self) -> None:
         now = time.time()
@@ -659,6 +797,49 @@ class MonitorApp:
             ptz_async("stop", w.camera)
 
     def on_mouse(self, event: int, x: int, y: int, flags: int, _param) -> None:
+        lay = self._control_layout
+
+        if event == cv2.EVENT_LBUTTONUP:
+            self._timeline_drag = False
+            if self.pressed_dir:
+                self.stop_ptz()
+            return
+
+        if lay and y >= MOSAIC_H:
+            action = hit_controls(lay, x, y)
+            if event == cv2.EVENT_LBUTTONDOWN:
+                if action == "timeline":
+                    self._timeline_drag = True
+                    t0, t1 = self._timeline_range
+                    self.enter_playback(timeline_ts(lay, x, t0, t1))
+                elif action == "live":
+                    self.go_live()
+                elif action == "play":
+                    if self.live:
+                        self.enter_playback(self.playhead)
+                        self.set_playing(True)
+                    else:
+                        self.set_playing(not self.playing)
+                elif action == "stop":
+                    self.playing = False
+                    for pb in self._playback.values():
+                        pb.set_playing(False)
+                    if not self.live:
+                        self.enter_playback(self.playhead)
+                elif action == "prev":
+                    self.jump(-60)
+                elif action == "next":
+                    self.jump(60)
+                elif action == "step_back":
+                    self.jump(-5)
+                elif action == "step_fwd":
+                    self.jump(5)
+                return
+            if event == cv2.EVENT_MOUSEMOVE and self._timeline_drag and (flags & cv2.EVENT_FLAG_LBUTTON):
+                t0, t1 = self._timeline_range
+                self.enter_playback(timeline_ts(lay, x, t0, t1))
+            return
+
         slot = self.slot_at(x, y)
         if slot is None:
             return
@@ -667,10 +848,9 @@ class MonitorApp:
         local_x, local_y = x - ox, y - oy
 
         if event == cv2.EVENT_LBUTTONDBLCLK:
-            # Alterna 1x1 / 2x2
             if self.solo == slot:
                 self.solo = None
-                print(f"Grid 2x2")
+                print("Grid 2x2")
             else:
                 self.solo = slot
                 self.selected = slot
@@ -685,11 +865,6 @@ class MonitorApp:
                 self.move_ptz(arrow)
             else:
                 print(f"Selecionada: slot {slot + 1}")
-            return
-
-        if event == cv2.EVENT_LBUTTONUP:
-            if self.pressed_dir:
-                self.stop_ptz()
             return
 
     def on_key(self, key: int) -> bool:
@@ -756,12 +931,11 @@ def main() -> int:
 
     app = MonitorApp(cameras, ffmpeg)
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(WINDOW, CELL_W * GRID_COLS, CELL_H * GRID_ROWS)
+    cv2.resizeWindow(WINDOW, MOSAIC_W, MOSAIC_H + TIMELINE_H)
     cv2.setMouseCallback(WINDOW, app.on_mouse)
 
     try:
         while True:
-            # Fechar no X da janela encerra o app (e o .bat)
             try:
                 if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                     break
@@ -770,6 +944,7 @@ def main() -> int:
 
             app.watchdog()
             app.maybe_discover_fill()
+            app.tick_playback()
             frame = app.build_frame()
             cv2.imshow(WINDOW, frame)
             key = cv2.waitKeyEx(1)
@@ -784,6 +959,7 @@ def main() -> int:
                 app.on_key_ex(key)
     finally:
         app.stop_workers()
+        app.recorder.stop_all()
         cv2.destroyAllWindows()
 
     return 0

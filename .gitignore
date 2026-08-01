@@ -1,1 +1,4 @@
 ./node_modules
+./recordings
+./__pycache__
+*.pyc

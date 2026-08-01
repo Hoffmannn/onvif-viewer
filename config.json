@@ -1,0 +1,5 @@
+{
+  "max_recordings_gb": 30,
+  "segment_seconds": 60,
+  "timeline_hours": 24
+}
