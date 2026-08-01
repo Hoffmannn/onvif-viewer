@@ -1,21 +1,29 @@
 """
-Monitor ONVIF nativo (Windows) — grid 2x2 com RTSP contínuo via FFmpeg.
+Monitor ONVIF (Windows) — grid 2x2 com RTSP contínuo via FFmpeg.
 
-Teclas:
-  R  — rediscobrir câmeras
-  F  — tela cheia
-  Q / Esc — sair
+Mouse:
+  Clique .............. seleciona câmera (mostra setas PTZ)
+  Segurar seta ........ movimenta PTZ
+  Duplo clique ........ alterna 1x1 / 2x2
+
+Teclado:
+  Setas ............... PTZ da câmera selecionada
+  R ................... rediscobrir
+  F ................... janela tela cheia
+  Esc / Q ............. sair
 """
 
 from __future__ import annotations
 
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -26,7 +34,40 @@ ROOT = Path(__file__).resolve().parent
 CELL_W, CELL_H = 960, 540
 GRID_COLS, GRID_ROWS = 2, 2
 SLOT_COUNT = GRID_COLS * GRID_ROWS
-WINDOW = "ONVIF Monitor 2x2"
+WINDOW = "ONVIF Monitor"
+ARROW_SIZE = 34
+STALE_SECONDS = 8.0
+RECONNECT_BASE = 1.5
+RECONNECT_MAX = 15.0
+CONNECT_STAGGER_S = 0.7
+DISCOVER_INTERVAL_S = 30.0
+CONNECT_TIMEOUT_S = 15.0
+STATUS_BAR_H = 42
+PTZ_MARGIN = 10
+PTZ_PAD = 4
+PTZ_ALPHA = 0.38
+PTZ_ALPHA_ACTIVE = 0.62
+
+
+def ascii_safe(text: str) -> str:
+    """OpenCV putText nao renderiza Unicode — evita '???' na tela."""
+    return (
+        str(text)
+        .replace("…", "...")
+        .replace("—", "-")
+        .replace("·", "|")
+        .encode("ascii", "replace")
+        .decode("ascii")
+    )
+
+
+@dataclass
+class CameraInfo:
+    hostname: str
+    port: int
+    path: str
+    stream_uri: str
+    label: str
 
 
 def find_ffmpeg() -> str:
@@ -45,33 +86,9 @@ def find_ffmpeg() -> str:
     )
 
 
-def discover_cameras() -> list[dict]:
-    """Usa o discovery Node.js já existente no projeto."""
-    cmd = ["node", str(ROOT / "discover-cli.js")]
-    print("Descobrindo câmeras ONVIF…")
-    proc = subprocess.run(
-        cmd,
-        cwd=str(ROOT),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or f"discover-cli exit {proc.returncode}")
-    data = json.loads(proc.stdout)
-    devices = [d for d in data.get("devices", []) if d.get("streamUri")]
-    print(f"Encontradas {len(devices)} câmera(s) com RTSP.")
-    for d in devices:
-        print(f"  - {d.get('hostname')}  {d.get('model') or d.get('name')}")
-    return devices
-
-
 def normalize_rtsp_url(url: str) -> str:
-    """Evita ambiguidade do '&' em path RTSP de câmeras OEM."""
     if not url:
         return url
-    # Só codifica & que ainda não esteja percent-encoded
     parts = url.split("://", 1)
     if len(parts) != 2:
         return url
@@ -83,23 +100,107 @@ def normalize_rtsp_url(url: str) -> str:
     return f"{scheme}://{rest.replace('&', '%26')}"
 
 
-class RtspWorker(threading.Thread):
-    """Mantém conexão RTSP contínua e decodifica frames com FFmpeg."""
+def discover_cameras() -> list[CameraInfo]:
+    cmd = ["node", str(ROOT / "discover-cli.js")]
+    print("Descobrindo cameras ONVIF...")
+    proc = subprocess.run(
+        cmd,
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or f"discover-cli exit {proc.returncode}")
+    data = json.loads(proc.stdout)
+    cameras: list[CameraInfo] = []
+    for d in data.get("devices", []):
+        if not d.get("streamUri"):
+            continue
+        name = d.get("model") or d.get("name") or d["hostname"]
+        cameras.append(
+            CameraInfo(
+                hostname=d["hostname"],
+                port=int(d.get("port") or 80),
+                path=d.get("path") or "/onvif/device_service",
+                stream_uri=d["streamUri"],
+                label=f"{name} ({d['hostname']})",
+            )
+        )
+    print(f"Encontradas {len(cameras)} câmera(s) com RTSP.")
+    for cam in cameras:
+        print(f"  - {cam.label}")
+    return cameras
 
-    def __init__(self, label: str, rtsp_url: str, ffmpeg: str):
+
+def ptz_async(action: str, cam: CameraInfo, direction: Optional[str] = None) -> None:
+    def _run() -> None:
+        cmd = [
+            "node",
+            str(ROOT / "ptz-cli.js"),
+            action,
+            "--host",
+            cam.hostname,
+            "--port",
+            str(cam.port),
+            "--path",
+            cam.path,
+        ]
+        if action == "move" and direction:
+            cmd.extend(["--dir", direction, "--timeout", "600", "--speed", "0.45"])
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=12,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "").strip()
+                print(f"PTZ {cam.hostname}: {err}")
+        except Exception as exc:
+            print(f"PTZ {cam.hostname}: {exc}")
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+class RtspWorker(threading.Thread):
+    """RTSP contínuo com watchdog e reconnect com backoff."""
+
+    def __init__(self, camera: CameraInfo, ffmpeg: str):
         super().__init__(daemon=True)
-        self.label = label
-        self.rtsp_url = normalize_rtsp_url(rtsp_url)
+        self.camera = camera
+        self.label = camera.label
+        self.rtsp_url = normalize_rtsp_url(camera.stream_uri)
         self.ffmpeg = ffmpeg
         self.frame: Optional[np.ndarray] = None
         self.lock = threading.Lock()
         self.error: Optional[str] = None
         self._stop = threading.Event()
+        self._force_reconnect = threading.Event()
         self.fps = 0.0
+        self.last_frame_at = 0.0
+        self.connecting_since = 0.0
+        self.reconnects = 0
         self._proc: Optional[subprocess.Popen] = None
+        self._backoff = RECONNECT_BASE
+        self._reader: Optional[threading.Thread] = None
+        self._frame_queue: queue.Queue = queue.Queue(maxsize=2)
 
     def stop(self) -> None:
         self._stop.set()
+        self._kill_proc()
+
+    def request_reconnect(self, reason: str = "watchdog") -> None:
+        self.error = f"reconectando ({reason})..."
+        self._force_reconnect.set()
+        self._kill_proc()
+
+    def _kill_proc(self) -> None:
         if self._proc and self._proc.poll() is None:
             try:
                 self._proc.terminate()
@@ -111,7 +212,8 @@ class RtspWorker(threading.Thread):
                     pass
 
     def _spawn(self) -> subprocess.Popen:
-        # low_delay + tcp: conexão estável e menor latência
+        # Evitar -rw_timeout (inexistente em alguns builds) e probesize baixo (quebra HEVC).
+        # stderr=DEVNULL evita deadlock do pipe do FFmpeg.
         cmd = [
             self.ffmpeg,
             "-hide_banner",
@@ -123,10 +225,6 @@ class RtspWorker(threading.Thread):
             "nobuffer",
             "-flags",
             "low_delay",
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "0",
             "-i",
             self.rtsp_url,
             "-an",
@@ -143,26 +241,80 @@ class RtspWorker(threading.Thread):
         return subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             bufsize=CELL_W * CELL_H * 3,
         )
 
     def run(self) -> None:
         frame_bytes = CELL_W * CELL_H * 3
         while not self._stop.is_set():
+            self._force_reconnect.clear()
+            # Limpa fila antiga
+            while not self._frame_queue.empty():
+                try:
+                    self._frame_queue.get_nowait()
+                except queue.Empty:
+                    break
+
             try:
+                print(f"[{self.camera.hostname}] conectando RTSP...")
+                self.error = "conectando..."
+                self.connecting_since = time.time()
                 self._proc = self._spawn()
                 assert self._proc.stdout is not None
-                self.error = None
                 stamps: list[float] = []
-                while not self._stop.is_set():
-                    raw = self._proc.stdout.read(frame_bytes)
-                    if not raw or len(raw) < frame_bytes:
-                        err = ""
-                        if self._proc.stderr:
-                            err = self._proc.stderr.read().decode("utf-8", "replace")[:300]
-                        self.error = err.strip() or "stream interrompido"
+                got_frame = False
+
+                def _reader() -> None:
+                    try:
+                        while not self._stop.is_set() and not self._force_reconnect.is_set():
+                            raw = self._proc.stdout.read(frame_bytes) if self._proc and self._proc.stdout else b""
+                            if not raw or len(raw) < frame_bytes:
+                                self._frame_queue.put(None)
+                                return
+                            try:
+                                self._frame_queue.put(raw, timeout=1)
+                            except queue.Full:
+                                try:
+                                    self._frame_queue.get_nowait()
+                                except queue.Empty:
+                                    pass
+                                try:
+                                    self._frame_queue.put_nowait(raw)
+                                except queue.Full:
+                                    pass
+                    except Exception:
+                        try:
+                            self._frame_queue.put(None)
+                        except Exception:
+                            pass
+
+                self._reader = threading.Thread(target=_reader, daemon=True)
+                self._reader.start()
+
+                while not self._stop.is_set() and not self._force_reconnect.is_set():
+                    # Timeout de primeira conexao / frame
+                    if not got_frame and self.connecting_since:
+                        waited = time.time() - self.connecting_since
+                        if waited > CONNECT_TIMEOUT_S:
+                            self.error = f"timeout conexao ({CONNECT_TIMEOUT_S:.0f}s)"
+                            print(f"[{self.camera.hostname}] {self.error}")
+                            break
+
+                    try:
+                        raw = self._frame_queue.get(timeout=0.5)
+                    except queue.Empty:
+                        continue
+
+                    if raw is None:
+                        code = self._proc.poll() if self._proc else None
+                        self.error = (
+                            f"stream interrompido (ffmpeg exit {code})"
+                            if code not in (None, 0)
+                            else "stream interrompido"
+                        )
                         break
+
                     img = np.frombuffer(raw, dtype=np.uint8).reshape((CELL_H, CELL_W, 3)).copy()
                     now = time.time()
                     stamps.append(now)
@@ -170,71 +322,423 @@ class RtspWorker(threading.Thread):
                     with self.lock:
                         self.frame = img
                         self.fps = float(len(stamps))
-                if self._proc.poll() is None:
-                    self._proc.terminate()
+                        self.last_frame_at = now
+                        self.error = None
+                    if not got_frame:
+                        got_frame = True
+                        self.connecting_since = 0.0
+                        self._backoff = RECONNECT_BASE
+                        print(f"[{self.camera.hostname}] stream OK")
+
+                self._force_reconnect.set()
+                self._kill_proc()
+                if self._reader:
+                    self._reader.join(timeout=2)
+                    self._reader = None
             except Exception as exc:
                 self.error = str(exc)
+
             if self._stop.is_set():
                 break
-            time.sleep(1.0)  # reconecta automaticamente
+
+            self.reconnects += 1
+            wait = self._backoff
+            self.error = f"reconectando em {wait:.0f}s... (#{self.reconnects})"
+            print(f"[{self.camera.hostname}] {self.error}")
+            end = time.time() + wait
+            while time.time() < end and not self._stop.is_set():
+                time.sleep(0.1)
+            self._backoff = min(RECONNECT_MAX, self._backoff * 1.7)
 
 
-def placeholder(text: str) -> np.ndarray:
-    img = np.zeros((CELL_H, CELL_W, 3), dtype=np.uint8)
+def placeholder(text: str, size: Optional[tuple[int, int]] = None) -> np.ndarray:
+    w, h = size or (CELL_W, CELL_H)
+    img = np.zeros((h, w, 3), dtype=np.uint8)
     img[:] = (20, 24, 30)
-    cv2.putText(img, text, (24, CELL_H // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (160, 170, 180), 2, cv2.LINE_AA)
+    cv2.putText(
+        img,
+        ascii_safe(text),
+        (24, h // 2),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (160, 170, 180),
+        2,
+        cv2.LINE_AA,
+    )
     return img
 
 
-def draw_overlay(frame: np.ndarray, title: str, fps: float, err: Optional[str]) -> np.ndarray:
+def arrow_rects(cell_w: int, cell_h: int) -> dict[str, tuple[int, int, int, int]]:
+    """D-pad no canto inferior direito, acima da barra de status."""
+    s = ARROW_SIZE
+    pad = PTZ_PAD
+    cluster_w = s * 3 + pad * 2
+    cluster_h = s * 3 + pad * 2
+    origin_x = cell_w - PTZ_MARGIN - cluster_w
+    origin_y = cell_h - STATUS_BAR_H - PTZ_MARGIN - cluster_h
+    cx = origin_x + cluster_w // 2
+    cy = origin_y + cluster_h // 2
+    return {
+        "up": (cx - s // 2, cy - s - pad - s // 2, cx + s // 2, cy - pad - s // 2),
+        "down": (cx - s // 2, cy + pad + s // 2, cx + s // 2, cy + s + pad + s // 2),
+        "left": (cx - s - pad - s // 2, cy - s // 2, cx - pad - s // 2, cy + s // 2),
+        "right": (cx + pad + s // 2, cy - s // 2, cx + s + pad + s // 2, cy + s // 2),
+    }
+
+
+def draw_arrow_button(img: np.ndarray, rect: tuple[int, int, int, int], direction: str, active: bool) -> None:
+    x1, y1, x2, y2 = rect
+    fill = (50, 120, 100) if active else (35, 45, 55)
+    border = (120, 240, 220) if active else (140, 160, 170)
+    alpha = PTZ_ALPHA_ACTIVE if active else PTZ_ALPHA
+
+    overlay = img.copy()
+    cv2.rectangle(overlay, (x1, y1), (x2, y2), fill, -1)
+    cv2.rectangle(overlay, (x1, y1), (x2, y2), border, 1)
+    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+    size = 9
+    if direction == "up":
+        pts = np.array([[cx, cy - size], [cx - size, cy + size // 2], [cx + size, cy + size // 2]])
+    elif direction == "down":
+        pts = np.array([[cx, cy + size], [cx - size, cy - size // 2], [cx + size, cy - size // 2]])
+    elif direction == "left":
+        pts = np.array([[cx - size, cy], [cx + size // 2, cy - size], [cx + size // 2, cy + size]])
+    else:
+        pts = np.array([[cx + size, cy], [cx - size // 2, cy - size], [cx - size // 2, cy + size]])
+    cv2.fillConvexPoly(overlay, pts, border)
+    cv2.addWeighted(overlay, alpha, img, 1.0 - alpha, 0, img)
+
+
+def draw_overlay(
+    frame: np.ndarray,
+    title: str,
+    fps: float,
+    err: Optional[str],
+    selected: bool,
+    pressed_dir: Optional[str],
+    reconnects: int,
+) -> np.ndarray:
     out = frame.copy()
-    cv2.rectangle(out, (0, CELL_H - 42), (CELL_W, CELL_H), (0, 0, 0), -1)
-    label = f"{title}  |  {fps:.0f} fps" if not err else f"{title}  |  ERRO"
-    cv2.putText(out, label, (12, CELL_H - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (80, 220, 200), 2, cv2.LINE_AA)
+    h, w = out.shape[:2]
+
+    if selected:
+        cv2.rectangle(out, (2, 2), (w - 3, h - 3), (80, 220, 200), 3)
+        for direction, rect in arrow_rects(w, h).items():
+            draw_arrow_button(out, rect, direction, active=(pressed_dir == direction))
+
+    cv2.rectangle(out, (0, h - STATUS_BAR_H), (w, h), (0, 0, 0), -1)
+    status = f"{fps:.0f} fps"
+    if reconnects:
+        status += f"  |  reconn {reconnects}"
     if err:
-        cv2.putText(out, err[:60], (12, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (80, 80, 230), 2, cv2.LINE_AA)
+        soft = err.lower().startswith(("conectando", "reconectando", "timeout"))
+        label = f"{title}  |  {err}" if soft else f"{title}  |  ERRO"
+    else:
+        label = f"{title}  |  {status}"
+    cv2.putText(
+        out,
+        ascii_safe(label)[:90],
+        (12, h - 14),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.65,
+        (80, 220, 200),
+        2,
+        cv2.LINE_AA,
+    )
+    if err and not err.lower().startswith(("conectando", "reconectando")):
+        cv2.putText(
+            out,
+            ascii_safe(err)[:70],
+            (12, 36),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (80, 80, 230),
+            2,
+            cv2.LINE_AA,
+        )
     return out
 
 
-def build_mosaic(workers: list[Optional[RtspWorker]]) -> np.ndarray:
-    cells = []
-    for i in range(SLOT_COUNT):
-        w = workers[i] if i < len(workers) else None
+def hit_arrow(local_x: int, local_y: int, cell_w: int, cell_h: int) -> Optional[str]:
+    for direction, (x1, y1, x2, y2) in arrow_rects(cell_w, cell_h).items():
+        if x1 <= local_x <= x2 and y1 <= local_y <= y2:
+            return direction
+    return None
+
+
+class MonitorApp:
+    def __init__(self, cameras: list[CameraInfo], ffmpeg: str):
+        self.cameras = cameras
+        self.ffmpeg = ffmpeg
+        self.workers: list[Optional[RtspWorker]] = [None] * SLOT_COUNT
+        self.selected: Optional[int] = None
+        self.solo: Optional[int] = None
+        self.pressed_dir: Optional[str] = None
+        self.window_fullscreen = False
+        self._last_click_ts = 0.0
+        self._workers_lock = threading.Lock()
+        self._discovering = False
+        self._last_discover_at = time.time()
+        self._discover_status = ""
+        self.start_workers(cameras)
+
+    def start_workers(self, cameras: list[CameraInfo]) -> None:
+        self.stop_workers()
+        with self._workers_lock:
+            self.workers = [None] * SLOT_COUNT
+        for i, cam in enumerate(cameras[:SLOT_COUNT]):
+            self.attach_camera(i, cam)
+            if i < min(len(cameras), SLOT_COUNT) - 1:
+                time.sleep(CONNECT_STAGGER_S)
+
+    def stop_workers(self) -> None:
+        with self._workers_lock:
+            current = list(self.workers)
+            self.workers = [None] * SLOT_COUNT
+        for w in current:
+            if w:
+                w.stop()
+        for w in current:
+            if w:
+                w.join(timeout=3)
+
+    def attach_camera(self, slot: int, cam: CameraInfo) -> bool:
+        with self._workers_lock:
+            if slot < 0 or slot >= SLOT_COUNT or self.workers[slot] is not None:
+                return False
+            for w in self.workers:
+                if w and w.camera.hostname == cam.hostname:
+                    return False
+            worker = RtspWorker(cam, self.ffmpeg)
+            worker.start()
+            self.workers[slot] = worker
+            if not any(c.hostname == cam.hostname for c in self.cameras):
+                self.cameras.append(cam)
+        print(f"Slot {slot + 1}: {cam.label}")
+        return True
+
+    def connected_hosts(self) -> set[str]:
+        with self._workers_lock:
+            return {w.camera.hostname for w in self.workers if w}
+
+    def empty_slots(self) -> list[int]:
+        with self._workers_lock:
+            return [i for i, w in enumerate(self.workers) if w is None]
+
+    def maybe_discover_fill(self) -> None:
+        if self._discovering:
+            return
+        if not self.empty_slots():
+            self._discover_status = ""
+            return
+        now = time.time()
+        if self._last_discover_at and (now - self._last_discover_at) < DISCOVER_INTERVAL_S:
+            remaining = int(DISCOVER_INTERVAL_S - (now - self._last_discover_at))
+            self._discover_status = f"proximo scan em {max(0, remaining)}s"
+            return
+        self._last_discover_at = now
+        self._discover_status = "procurando novas cameras..."
+        threading.Thread(target=self._discover_fill_worker, daemon=True).start()
+
+    def _discover_fill_worker(self) -> None:
+        self._discovering = True
+        try:
+            print("Discovery periodico (preencher slots vazios)...")
+            found = discover_cameras()
+            known = self.connected_hosts()
+            newcomers = [c for c in found if c.hostname not in known]
+            if not newcomers:
+                print("Nenhuma camera nova encontrada.")
+                self._discover_status = "nenhuma camera nova"
+                return
+            for cam in newcomers:
+                empties = self.empty_slots()
+                if not empties:
+                    break
+                self.attach_camera(empties[0], cam)
+                time.sleep(CONNECT_STAGGER_S)
+            self._discover_status = ""
+        except Exception as exc:
+            print(f"Discovery periodico falhou: {exc}")
+            self._discover_status = "falha no scan"
+        finally:
+            self._discovering = False
+
+    def cell_geom(self, slot: int) -> tuple[int, int, int, int]:
+        """origin_x, origin_y, cell_w, cell_h no mosaico atual."""
+        if self.solo is not None:
+            return 0, 0, CELL_W * GRID_COLS, CELL_H * GRID_ROWS
+        col = slot % GRID_COLS
+        row = slot // GRID_COLS
+        return col * CELL_W, row * CELL_H, CELL_W, CELL_H
+
+    def slot_at(self, x: int, y: int) -> Optional[int]:
+        if self.solo is not None:
+            return self.solo
+        if x < 0 or y < 0 or x >= CELL_W * GRID_COLS or y >= CELL_H * GRID_ROWS:
+            return None
+        col = 0 if x < CELL_W else 1
+        row = 0 if y < CELL_H else 1
+        return row * GRID_COLS + col
+
+    def render_cell(self, slot: int, target_w: int, target_h: int) -> np.ndarray:
+        with self._workers_lock:
+            w = self.workers[slot] if slot < len(self.workers) else None
+
         if w is None:
-            cells.append(placeholder(f"Slot {i + 1}"))
-            continue
+            msg = f"Slot {slot + 1}"
+            if self._discover_status:
+                msg = f"Slot {slot + 1} - {self._discover_status}"
+            return placeholder(msg, (target_w, target_h))
+
         with w.lock:
             frame = None if w.frame is None else w.frame.copy()
             fps = w.fps
             err = w.error
+            reconnects = w.reconnects
+
         if frame is None:
-            frame = placeholder(f"Conectando {w.label}…")
-        cells.append(draw_overlay(frame, w.label, fps, err))
+            frame = placeholder(f"Conectando {w.label}...")
 
-    top = np.hstack(cells[0:2])
-    bottom = np.hstack(cells[2:4])
-    return np.vstack([top, bottom])
+        if frame.shape[1] != target_w or frame.shape[0] != target_h:
+            frame = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
 
+        return draw_overlay(
+            frame,
+            w.label,
+            fps,
+            err,
+            selected=(self.selected == slot),
+            pressed_dir=self.pressed_dir if self.selected == slot else None,
+            reconnects=reconnects,
+        )
 
-def start_workers(devices: list[dict], ffmpeg: str) -> list[Optional[RtspWorker]]:
-    workers: list[Optional[RtspWorker]] = [None] * SLOT_COUNT
-    for i, device in enumerate(devices[:SLOT_COUNT]):
-        label = device.get("model") or device.get("name") or device["hostname"]
-        label = f"{label} ({device['hostname']})"
-        worker = RtspWorker(label, device["streamUri"], ffmpeg)
-        worker.start()
-        workers[i] = worker
-        print(f"RTSP contínuo: {label}")
-    return workers
+    def build_frame(self) -> np.ndarray:
+        if self.solo is not None:
+            return self.render_cell(self.solo, CELL_W * GRID_COLS, CELL_H * GRID_ROWS)
 
+        cells = [self.render_cell(i, CELL_W, CELL_H) for i in range(SLOT_COUNT)]
+        top = np.hstack(cells[0:2])
+        bottom = np.hstack(cells[2:4])
+        return np.vstack([top, bottom])
 
-def stop_workers(workers: list[Optional[RtspWorker]]) -> None:
-    for w in workers:
+    def watchdog(self) -> None:
+        now = time.time()
+        with self._workers_lock:
+            workers = [w for w in self.workers if w]
+        for w in workers:
+            if w.last_frame_at:
+                if (now - w.last_frame_at) > STALE_SECONDS and not w._force_reconnect.is_set():
+                    print(f"[{w.camera.hostname}] frame stale > {STALE_SECONDS:.0f}s")
+                    w.request_reconnect("sinal perdido")
+                continue
+            # Sem frame ainda: timeout de conexao inicial
+            if w.connecting_since and (now - w.connecting_since) > CONNECT_TIMEOUT_S:
+                if not w._force_reconnect.is_set():
+                    print(f"[{w.camera.hostname}] timeout conexao inicial")
+                    w.request_reconnect("timeout conexao")
+
+    def move_ptz(self, direction: str) -> None:
+        if self.selected is None:
+            return
+        with self._workers_lock:
+            w = self.workers[self.selected] if self.selected < len(self.workers) else None
+        if not w:
+            return
+        self.pressed_dir = direction
+        ptz_async("move", w.camera, direction)
+
+    def stop_ptz(self) -> None:
+        if self.selected is None:
+            self.pressed_dir = None
+            return
+        with self._workers_lock:
+            w = self.workers[self.selected] if self.selected < len(self.workers) else None
+        self.pressed_dir = None
         if w:
-            w.stop()
-    for w in workers:
-        if w:
-            w.join(timeout=3)
+            ptz_async("stop", w.camera)
+
+    def on_mouse(self, event: int, x: int, y: int, flags: int, _param) -> None:
+        slot = self.slot_at(x, y)
+        if slot is None:
+            return
+
+        ox, oy, cw, ch = self.cell_geom(slot)
+        local_x, local_y = x - ox, y - oy
+
+        if event == cv2.EVENT_LBUTTONDBLCLK:
+            # Alterna 1x1 / 2x2
+            if self.solo == slot:
+                self.solo = None
+                print(f"Grid 2x2")
+            else:
+                self.solo = slot
+                self.selected = slot
+                print(f"Solo slot {slot + 1}")
+            self.pressed_dir = None
+            return
+
+        if event == cv2.EVENT_LBUTTONDOWN:
+            self.selected = slot
+            arrow = hit_arrow(local_x, local_y, cw, ch)
+            if arrow:
+                self.move_ptz(arrow)
+            else:
+                print(f"Selecionada: slot {slot + 1}")
+            return
+
+        if event == cv2.EVENT_LBUTTONUP:
+            if self.pressed_dir:
+                self.stop_ptz()
+            return
+
+    def on_key(self, key: int) -> bool:
+        """Retorna False para sair."""
+        if key in (27, ord("q"), ord("Q")):
+            return False
+        if key in (ord("f"), ord("F")):
+            self.window_fullscreen = not self.window_fullscreen
+            cv2.setWindowProperty(
+                WINDOW,
+                cv2.WND_PROP_FULLSCREEN,
+                cv2.WINDOW_FULLSCREEN if self.window_fullscreen else cv2.WINDOW_NORMAL,
+            )
+        if key in (ord("r"), ord("R")):
+            print("Redescobrindo...")
+            cams = discover_cameras()
+            self.cameras = cams
+            self.selected = None
+            self.solo = None
+            self._last_discover_at = time.time()
+            self.start_workers(cams)
+        # Setas do teclado
+        if key == 0 or key == 255:
+            return True
+        # OpenCV special keys (waitKey): arrows often come as 0 then code on Windows via waitKeyEx
+        return True
+
+    def on_key_ex(self, key: int) -> None:
+        mapping = {
+            2490368: "up",  # waitKeyEx up
+            2621440: "down",
+            2424832: "left",
+            2555904: "right",
+        }
+        direction = mapping.get(key)
+        if direction:
+            if self.selected is None:
+                # seleciona primeiro slot ocupado
+                for i, w in enumerate(self.workers):
+                    if w:
+                        self.selected = i
+                        break
+            self.move_ptz(direction)
+            # nudge: para após pequeno delay em thread
+            def _stop_later() -> None:
+                time.sleep(0.35)
+                self.stop_ptz()
+
+            threading.Thread(target=_stop_later, daemon=True).start()
 
 
 def main() -> int:
@@ -245,37 +749,41 @@ def main() -> int:
         return 1
 
     print(f"FFmpeg: {ffmpeg}")
-    devices = discover_cameras()
-    if not devices:
+    cameras = discover_cameras()
+    if not cameras:
         print("Nenhuma câmera com stream RTSP.", file=sys.stderr)
         return 1
 
-    workers = start_workers(devices, ffmpeg)
-    fullscreen = False
+    app = MonitorApp(cameras, ffmpeg)
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW, CELL_W * GRID_COLS, CELL_H * GRID_ROWS)
+    cv2.setMouseCallback(WINDOW, app.on_mouse)
 
     try:
         while True:
-            mosaic = build_mosaic(workers)
-            cv2.imshow(WINDOW, mosaic)
-            key = cv2.waitKey(1) & 0xFF
-            if key in (27, ord("q"), ord("Q")):
+            # Fechar no X da janela encerra o app (e o .bat)
+            try:
+                if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                    break
+            except cv2.error:
                 break
-            if key in (ord("f"), ord("F")):
-                fullscreen = not fullscreen
-                cv2.setWindowProperty(
-                    WINDOW,
-                    cv2.WND_PROP_FULLSCREEN,
-                    cv2.WINDOW_FULLSCREEN if fullscreen else cv2.WINDOW_NORMAL,
-                )
-            if key in (ord("r"), ord("R")):
-                print("Redescobrindo…")
-                stop_workers(workers)
-                devices = discover_cameras()
-                workers = start_workers(devices, ffmpeg)
+
+            app.watchdog()
+            app.maybe_discover_fill()
+            frame = app.build_frame()
+            cv2.imshow(WINDOW, frame)
+            key = cv2.waitKeyEx(1)
+            if key == -1:
+                continue
+            low = key & 0xFF
+            if low in (27, ord("q"), ord("Q")):
+                break
+            if not app.on_key(low):
+                break
+            if key in (2490368, 2621440, 2424832, 2555904):
+                app.on_key_ex(key)
     finally:
-        stop_workers(workers)
+        app.stop_workers()
         cv2.destroyAllWindows()
 
     return 0

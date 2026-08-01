@@ -10,4 +10,4 @@ if errorlevel 1 (
 echo.
 echo Iniciando monitor 2x2 (RTSP via FFmpeg)...
 python viewer.py
-pause
+exit /b %ERRORLEVEL%

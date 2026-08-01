@@ -5,7 +5,8 @@
   "scripts": {
     "discover": "node discover-cli.js",
     "viewer": "python viewer.py",
-    "start": "python viewer.py"
+    "start": "python viewer.py",
+    "ptz": "node ptz-cli.js"
   },
   "dependencies": {
     "onvif": "^0.8.0"

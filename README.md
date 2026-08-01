@@ -1,10 +1,10 @@
 # ONVIF Monitor (Windows)
 
-Monitor 2×2 com descoberta ONVIF e stream **RTSP contínuo** via FFmpeg.
+Monitor 2×2 com descoberta ONVIF, stream **RTSP contínuo** (FFmpeg), PTZ e reconnect automático.
 
 ## Requisitos
 
-- Node.js (discovery ONVIF)
+- Node.js (discovery + PTZ ONVIF)
 - Python 3
 - FFmpeg (`winget install Gyan.FFmpeg`)
 
@@ -15,16 +15,19 @@ npm install
 pip install -r requirements.txt
 ```
 
-Duplo clique em `start-viewer.bat` **ou**:
+Duplo clique em `start-viewer.bat` **ou** `npm start`
 
-```bash
-npm start
-```
+### Controles
 
-Teclas: `R` rediscobrir · `F` tela cheia · `Q` sair
+| Ação | Como |
+|------|------|
+| Selecionar câmera | Clique (aparecem setas PTZ) |
+| Mover PTZ | Segurar seta na tela ou setas do teclado |
+| Ampliar 1×1 | Duplo clique |
+| Voltar ao 2×2 | Duplo clique de novo |
+| Slot vazio | A cada 30s busca novas câmeras ONVIF |
+| Redescobrir | `R` |
+| Janela cheia | `F` |
+| Sair | `Q` / `Esc` |
 
-Só descobrir (JSON no terminal):
-
-```bash
-npm run discover
-```
+Se o sinal cair, o viewer reconecta sozinho com backoff.
