@@ -1,0 +1,13 @@
+{
+  "name": "onvif-viewer",
+  "version": "1.0.0",
+  "description": "Descoberta ONVIF e monitor 2x2 via RTSP/FFmpeg",
+  "scripts": {
+    "discover": "node discover-cli.js",
+    "viewer": "python viewer.py",
+    "start": "python viewer.py"
+  },
+  "dependencies": {
+    "onvif": "^0.8.0"
+  }
+}
