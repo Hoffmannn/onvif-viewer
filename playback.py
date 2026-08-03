@@ -1,5 +1,6 @@
 """
 Playback de segmentos gravados via FFmpeg em tempo real (1x).
+Todas as cameras seguem o mesmo playhead; gaps = placeholder.
 """
 
 from __future__ import annotations
@@ -11,14 +12,14 @@ from typing import Optional
 
 import numpy as np
 
-from recorder import find_segment_at, list_segments
+from recorder import find_segment_at
 
-# FPS tipico das cameras deste projeto; usado so para pacing de fallback
 DEFAULT_FPS = 12.0
+NO_REC_MSG = "sem gravacao neste periodo"
 
 
 class FilePlaybackWorker(threading.Thread):
-    """Le frames de gravacoes em velocidade 1x (tempo real)."""
+    """Le frames de gravacoes em velocidade 1x, sincronizado ao playhead compartilhado."""
 
     def __init__(self, hostname: str, ffmpeg: str, width: int, height: int):
         super().__init__(daemon=True)
@@ -63,6 +64,11 @@ class FilePlaybackWorker(threading.Thread):
                 except Exception:
                     pass
 
+    def _set_gap(self) -> None:
+        with self.lock:
+            self.frame = None
+            self.error = NO_REC_MSG
+
     def _spawn(self, path: str, offset: float, realtime: bool) -> subprocess.Popen:
         cmd = [
             self.ffmpeg,
@@ -72,7 +78,6 @@ class FilePlaybackWorker(threading.Thread):
             "-ss",
             f"{offset:.3f}",
         ]
-        # -re = le o arquivo na taxa nativa (1 segundo de video por 1 segundo real)
         if realtime:
             cmd.append("-re")
         cmd.extend(
@@ -81,7 +86,9 @@ class FilePlaybackWorker(threading.Thread):
                 path,
                 "-an",
                 "-vf",
-                f"scale={self.width}:{self.height}",
+                f"scale={self.width}:{self.height}:flags=fast_bilinear",
+                "-fps_mode",
+                "passthrough",
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
@@ -94,7 +101,7 @@ class FilePlaybackWorker(threading.Thread):
     def grab_still(self, ts: float) -> Optional[np.ndarray]:
         hit = find_segment_at(self.hostname, ts)
         if not hit:
-            self.error = "sem gravacao"
+            self._set_gap()
             return None
         seg, offset = hit
         frame_bytes = self.width * self.height * 3
@@ -103,12 +110,13 @@ class FilePlaybackWorker(threading.Thread):
             assert proc.stdout is not None
             raw = proc.stdout.read(frame_bytes)
             if not raw or len(raw) < frame_bytes:
-                self.error = "falha ao ler frame"
+                self._set_gap()
+                self.error = NO_REC_MSG
                 return None
             img = np.frombuffer(raw, dtype=np.uint8).reshape((self.height, self.width, 3)).copy()
-            self.error = None
             with self.lock:
                 self.frame = img
+                self.error = None
             return img
         finally:
             try:
@@ -141,48 +149,57 @@ class FilePlaybackWorker(threading.Thread):
 
             hit = find_segment_at(self.hostname, self._playhead)
             if not hit:
-                self.error = "sem gravacao"
-                self._playing = False
-                time.sleep(0.3)
+                # Gap: mantém o playhead andando com o relógio (sync com as outras)
+                self._set_gap()
+                gap_origin_wall = time.time()
+                gap_origin_media = self._playhead
+                while (
+                    not self._stop.is_set()
+                    and self._playing
+                    and self._seek_ts is None
+                ):
+                    self._playhead = gap_origin_media + (time.time() - gap_origin_wall)
+                    if find_segment_at(self.hostname, self._playhead):
+                        break
+                    time.sleep(0.2)
                 continue
 
             seg, offset = hit
             self._proc = self._spawn(str(seg.path), offset, realtime=True)
             assert self._proc.stdout is not None
-            self.error = None
+            with self.lock:
+                self.error = None
             wall_origin = time.time()
             media_origin = self._playhead
             next_due = time.time()
 
             while not self._stop.is_set() and self._playing and self._seek_ts is None:
+                # Sai se o playhead passou do fim do segmento (gap a frente)
+                if self._playhead >= seg.end_ts:
+                    break
+
                 raw = self._proc.stdout.read(frame_bytes)
                 if not raw or len(raw) < frame_bytes:
                     self._playhead = min(seg.end_ts, media_origin + (time.time() - wall_origin))
-                    # se acabou o arquivo antes do fim estimado, pula para o proximo segmento
                     if self._playhead < seg.end_ts - 0.5:
-                        self._playhead = seg.end_ts + 0.01
+                        self._playhead = seg.end_ts
                     break
 
                 img = np.frombuffer(raw, dtype=np.uint8).reshape((self.height, self.width, 3)).copy()
                 with self.lock:
                     self.frame = img
+                    self.error = None
 
-                # Playhead = tempo de midia em 1x pelo relogio de parede
                 self._playhead = media_origin + (time.time() - wall_origin)
 
-                # Pacing extra caso -re nao segure (decode muito rapido)
                 next_due += frame_interval
                 delay = next_due - time.time()
                 if delay > 0:
                     time.sleep(min(delay, 0.5))
                 elif delay < -1.0:
-                    # muito atrasado: realinha
                     next_due = time.time()
 
             self._kill()
-
-            if not list_segments(self.hostname):
-                self._playing = False
 
             if not self._playing and not self._stop.is_set() and self._seek_ts is None:
                 self.grab_still(self._playhead)

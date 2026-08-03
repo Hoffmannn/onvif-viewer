@@ -20,6 +20,7 @@ const { discoverDevices, enrichDevice } = require('./discovery');
         model: d.model,
         manufacturer: d.manufacturer,
         streamUri: d.streamUri || null,
+        subStreamUri: d.subStreamUri || null,
         snapshotUri: d.snapshotUri || null,
         connected: Boolean(d.connected),
       })),

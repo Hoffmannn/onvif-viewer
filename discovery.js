@@ -317,24 +317,50 @@ function enrichDevice(device, credentials = {}) {
       };
 
       cam.getStreamUri({ protocol: 'RTSP' }, (streamErr, stream) => {
-        cam.getSnapshotUri({}, (snapErr, snap) => {
-          const snapshotUri = snapErr ? null : (snap?.uri || '').trim() || null;
-          resolve({
-            ...device,
-            connected: true,
-            name: info.model || device.name,
-            manufacturer: info.manufacturer,
-            model: info.model,
-            firmwareVersion: info.firmwareVersion,
-            serialNumber: info.serialNumber,
-            profiles: (cam.profiles || []).map((p) => ({
-              token: p.$?.token,
-              name: p.name,
-            })),
-            streamUri: streamErr ? null : stream?.uri || null,
-            streamError: streamErr ? streamErr.message : null,
-            snapshotUri,
-            snapshotError: snapErr ? snapErr.message : null,
+        const profiles = cam.profiles || [];
+        const fetchUri = (profile) =>
+          new Promise((res) => {
+            if (!profile?.$?.token) return res(null);
+            cam.getStreamUri({ protocol: 'RTSP', profileToken: profile.$.token }, (err, s) => {
+              res(err ? null : (s?.uri || '').trim() || null);
+            });
+          });
+
+        Promise.all(profiles.map(fetchUri)).then((uris) => {
+          cam.getSnapshotUri({}, (snapErr, snap) => {
+            const byName = {};
+            profiles.forEach((p, i) => {
+              const n = String(p.name || '').toLowerCase();
+              if (uris[i]) byName[n] = uris[i];
+            });
+            const mainUri =
+              byName.mainstream ||
+              uris.find(Boolean) ||
+              (streamErr ? null : stream?.uri) ||
+              null;
+            const subUri =
+              byName.substream ||
+              uris.find((u) => u && u !== mainUri && /stream=1/.test(u)) ||
+              null;
+            const snapshotUri = snapErr ? null : (snap?.uri || '').trim() || null;
+            resolve({
+              ...device,
+              connected: true,
+              name: info.model || device.name,
+              manufacturer: info.manufacturer,
+              model: info.model,
+              firmwareVersion: info.firmwareVersion,
+              serialNumber: info.serialNumber,
+              profiles: profiles.map((p) => ({
+                token: p.$?.token,
+                name: p.name,
+              })),
+              streamUri: mainUri,
+              subStreamUri: subUri,
+              streamError: mainUri ? null : streamErr ? streamErr.message : 'sem stream',
+              snapshotUri,
+              snapshotError: snapErr ? snapErr.message : null,
+            });
           });
         });
       });

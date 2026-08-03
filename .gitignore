@@ -1,4 +1,7 @@
-./node_modules
-./recordings
-./__pycache__
+node_modules/
+recordings/
+__pycache__/
 *.pyc
+*.mkv
+*.mp4
+*.ts
